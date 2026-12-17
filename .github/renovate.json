@@ -3,8 +3,10 @@
   "extends": ["config:recommended"],
   "enabledManagers": ["dockerfile", "docker-compose"],
   "ignoreDeps": ["reverse-proxy-demo"],
-  "dependencyDashboard": true,
-  "dependencyDashboardTitle": "Dependency Dashboard",
+  "dependencyDashboard": {
+    "enabled": true,
+    "title": "Dependency Dashboard"
+  },
   "timezone": "Asia/Kolkata",
   "prConcurrentLimit": 3,
   "prHourlyLimit": 2,
