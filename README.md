@@ -4,13 +4,12 @@ An HTTP reverse proxy written in Go, with path-based routing, five load balancin
 
 Start with the Docker demo for mock backends and monitoring, or run the proxy locally against your own upstream services.
 
-The core HTTP features are implemented and tested. The project still has correctness and operational gaps described under [Current limitations](#current-limitations); the local performance baseline is not a production capacity or reliability guarantee.
-
 ## Contents
 
 - [Features](#features)
 - [Current limitations](#current-limitations)
 - [Project structure](#project-structure)
+- [Architecture](#architecture)
 - [Quick start: Docker demo](#quick-start-docker-demo)
 - [Run locally](#run-locally)
 - [Configuration](#configuration)
@@ -18,8 +17,7 @@ The core HTTP features are implemented and tested. The project still has correct
 - [HTTPS](#https)
 - [Health and monitoring](#health-and-monitoring)
 - [Troubleshooting](#troubleshooting)
-- [Development and contributions](#development-and-contributions)
-- [Dependency maintenance](#dependency-maintenance)
+- [Development](#development)
 - [License](#license)
 
 ## Features
@@ -29,27 +27,23 @@ The core HTTP features are implemented and tested. The project still has correct
 - Round-robin, weighted round-robin, least connections, IP hash, and cookie-based sticky sessions.
 - Background health checks, automatic backend failover, and per-backend circuit breakers.
 - Global and per-route token bucket rate limits with HTTP `429` and `Retry-After` responses.
-- Shared client-IP resolution for rate limiting and IP hashing, with explicit trusted-proxy CIDRs.
-- Configurable retries with bounded request body buffering and explicit write-method safeguards.
+- Client-IP resolution with explicit trusted-proxy CIDRs.
+- Configurable retries with bounded body buffering and `Idempotency-Key` safeguards for write methods.
 - HTTPS using certificate files or automatic Let's Encrypt certificates.
-- Separate liveness (`/livez`) and readiness (`/readyz`), detailed backend status (`/healthz`), and Prometheus metrics on an IP-restricted management listener.
-- JSON application completion logs and metrics for individual backend attempts.
-- Signal-driven HTTP shutdown on `SIGINT` or `SIGTERM`, with a shared 10-second server drain deadline. Health probes are canceled during shutdown.
-- GitHub Actions build, vet, race-test, Compose-validation, Docker-build, and container runtime smoke checks.
+- `/livez`, `/readyz`, `/healthz`, and Prometheus `/metrics` on a separate, IP-restricted management listener.
+- JSON completion logs, hot reload on `SIGHUP`, and graceful shutdown on `SIGINT`/`SIGTERM`.
 
 ## Current limitations
 
-Review scope: source and local validation on **2026-10-25**. These are current implementation limits, not claims that every deployment will encounter them.
+- **Not supported:** WebSocket/CONNECT tunnels, request and response trailers, validated gRPC, backend base paths or queries in backend URLs.
+- **Single process:** rate limits, health, and breaker state are in memory and local to each instance.
+- **No hard caps** on upload size, concurrent retry buffers, or tracked rate-limit clients.
+- **Management security** is a direct-peer IP allowlist only, without authentication or TLS.
+- **Sticky cookies** have no `Secure`, `SameSite`, or expiry attributes.
+- **Partial responses:** if copying a response fails after headers are sent, the connection is aborted and the request is not retried.
+- Encoded path separators such as `%2F` are decoded during forwarding.
 
-- **Trailers:** request and response trailers are deliberately dropped, including their `Trailer` declarations. Applications that require trailers are unsupported.
-- **URL forwarding:** use backend origin URLs such as `http://backend:9001`. Backend base paths and queries are rejected by configuration validation, and encoded path separators such as `%2F` are decoded during forwarding.
-- **Response failures:** response-copy failures abort the downstream connection or stream so clients can detect incomplete delivery. Partial data may already have arrived; the proxy does not retry or append an error body. These failures do not reset the backend breaker as a success.
-- **Resource controls:** application and redirect listeners have configurable header and idle timeouts and a header size limit. Server-wide request-body read and response write timeouts remain unset to support uploads and streaming; the management listener has separate bounded header, write, and idle timeouts. A positive route `timeout` limits each upstream attempt. Optional `total_timeout` bounds retry-body buffering, all attempts, and response delivery together. Upload size, concurrent buffers, and tracked limiter identities have no configured hard cap.
-- **Recovery and lifecycle:** each half-open breaker admits one recovery request at a time. Shutdown of stalled upstream requests still depends on request cancellation.
-- **Operations:** Management protection is a direct-peer IP allowlist, without user authentication or TLS. Use a private network and narrow CIDRs for remote monitoring. Rate limits and resilience state are local to each process. Idle limiter identities are removed only after their token buckets fully refill, so cleanup cannot grant extra requests. Sticky cookies have limited security/scoping controls.
-- **Protocols and deployment:** SSE (`text/event-stream`) headers and body chunks are flushed promptly; positive route `timeout` and `total_timeout` values still limit the stream duration. WebSocket/CONNECT tunnels, response trailers, and validated gRPC support are not implemented. Live ACME issuance, production load behavior, and release deployment are not covered by the local checks.
-
-Dynamic service discovery, authentication middleware, distributed rate limits, and release publishing are also outside the current implementation. Report reproducible bugs using the [contribution guide](CONTRIBUTING.md#report-a-bug-or-propose-a-feature).
+Report reproducible bugs using the [contribution guide](CONTRIBUTING.md#report-a-bug-or-propose-a-feature).
 
 ## Project structure
 
@@ -70,15 +64,130 @@ ratelimit/              In-memory per-IP token buckets
 metrics/                Prometheus text exposition
 config.yaml             Local upstream example
 demo/config.yaml        Docker demo routes
-prometheus/, grafana/    Scraping and dashboard provisioning
-.github/                CI and dependency-update configuration
+prometheus/, grafana/   Scraping and dashboard provisioning
 ```
 
-Tests live beside their implementation, with application integration and TLS setup tests at the root. Configuration is loaded at startup and can be reloaded with SIGHUP; runtime state is held in memory. Normal requests pass through global limiting, route matching, route limiting, backend selection, and forwarding. Management endpoints are registered separately.
+Tests live beside their implementation. Direct dependencies: `gopkg.in/yaml.v3`, `golang.org/x/time/rate`, and `golang.org/x/crypto/acme/autocert`.
+
+## Architecture
+
+### System overview
+
+The proxy is a single Go process that runs up to three listeners. Application traffic and management traffic never share a port.
+
+```mermaid
+flowchart LR
+    client([Clients]) -->|HTTP :port or HTTPS :https_port| app[Application listener]
+    client -.->|HTTP :http_port, TLS only| redirect["Redirect / ACME listener<br/>308 to HTTPS"]
+    ops([Probes and Prometheus]) -->|HTTP 127.0.0.1:9091| mgmt["Management listener<br/>CIDR allowlist"]
+
+    subgraph proc [reverse_proxy process]
+        app --> rt["runtimeHandler<br/>(reload.go)"]
+        mgmt --> rt
+        rt --> gen["Active configuration generation<br/>router, load balancers, breakers,<br/>limiters, metrics, health probes"]
+    end
+
+    gen -->|forwarded requests| b1[(Backend A)]
+    gen -->|forwarded requests| b2[(Backend B)]
+    gen -.->|GET health_check.path| b1
+    gen -.->|GET health_check.path| b2
+```
+
+| Listener | Address | Serves | Timeouts |
+| --- | --- | --- | --- |
+| Application | `:port`, or `:https_port` with TLS | Proxied routes | `server.*` settings; no body or write deadline |
+| Redirect / ACME | `:http_port` (TLS only) | `308` to HTTPS, plus HTTP-01 challenges with `auto_cert` | Same as application |
+| Management | `management.address` (default `127.0.0.1:9091`) | `/livez`, `/readyz`, `/healthz`, `/metrics` | 5s header, 10s write, 30s idle |
+
+### Request lifecycle
+
+```mermaid
+flowchart TD
+    A[Incoming request] --> B["runtimeHandler<br/>pins the current generation"]
+    B --> C["CompletionLogging<br/>one JSON line on stdout"]
+    C --> D["http.ServeMux<br/>path canonicalization"]
+    D --> E{"Global rate limit<br/>per client IP"}
+    E -->|exceeded| E429[429 + Retry-After]
+    E -->|allowed| F{"Router.Match<br/>longest prefix"}
+    F -->|no route| F502[502 no upstream route]
+    F --> G["Apply total_timeout<br/>context and read deadline"]
+    G --> H{"Route rate limit"}
+    H -->|exceeded| H429[429 + Retry-After]
+    H --> I{"Retry eligible?<br/>method, Idempotency-Key, retries > 0"}
+    I -->|yes| J["Buffer body up to<br/>max_request_body_bytes"]
+    I -->|no| K
+    J --> K["Attempt loop"]
+    K --> L["LoadBalancer.SelectExcluding<br/>healthy, breaker permits, not yet tried"]
+    L -->|none on first attempt| L503[503 all backends unhealthy]
+    L --> M["forward: rewrite path, clean headers,<br/>per-attempt timeout, RoundTrip"]
+    M -->|502/504, transport error, timeout| N{"Attempts left?"}
+    N -->|yes| K
+    N -->|no| O[502 or 504]
+    M -->|any other status| P["Stream response to client<br/>(flush per chunk for SSE)"]
+```
+
+- **Generation pinning:** each request keeps the configuration it started with, even if a reload happens mid-request.
+- **Selection** (`loadbalancer/`) skips backends that are probe-unhealthy, have an open breaker, or were already tried for this request.
+- **Forwarding** (`proxy/proxy.go`) strips hop-by-hop headers, `Connection`-named headers, trailers, `Forwarded`, and `X-Real-IP`. It then sets `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host`.
+- **Retries** happen only after `502`, `504`, connection errors, or per-attempt timeouts. Other responses, including `500` and `503`, go straight to the client.
+- **Breaker accounting:** responses below `500` count as success, while `5xx` and transport errors count as failures. Client cancellation counts as neither.
+
+### Circuit breaker states
+
+Each backend in each route has its own breaker:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Closed
+    Closed --> Open: consecutive failures >= failure_threshold
+    Open --> HalfOpen: cooldown elapsed (checked lazily)
+    HalfOpen --> Closed: recovery request succeeds (status below 500)
+    HalfOpen --> Open: recovery request fails
+    note right of HalfOpen: exactly one request admitted at a time
+```
+
+Health probes and breakers are independent: probes set `healthy`, breakers react only to real traffic, and a successful probe never closes a breaker. A backend gets traffic only when it is healthy and its breaker is not open.
+
+### Configuration generations and hot reload
+
+All per-configuration state lives in a **generation**: the router, load balancers, breakers, rate limiters, metrics, and health probes.
+
+```mermaid
+sequenceDiagram
+    participant Op as Operator
+    participant Main as main loop
+    participant RT as runtimeHandler
+    participant Old as Generation N
+    participant New as Generation N+1
+    Op->>Main: SIGHUP
+    Main->>Main: config.Load + validate
+    alt invalid, or listener/TLS/management changed
+        Main-->>Op: log "reload rejected", N stays active
+    else valid
+        Main->>New: build router, LBs, limiters, metrics, start probes
+        Main->>RT: swap current pointer to N+1
+        RT->>Old: cancel probes
+        Old-->>Old: wait for in-flight requests, then stop limiters, close idle conns
+    end
+```
+
+A reload therefore resets health, breaker, balancer, limiter, and metrics state. On `SIGINT`/`SIGTERM`, `/readyz` returns `503` and all listeners drain within a shared 10-second deadline.
+
+### Responses generated by the proxy
+
+| Status | When |
+| --- | --- |
+| `400` | A retry-eligible request body could not be read |
+| `429` | Global or route rate limit exceeded; includes `Retry-After` |
+| `502` | No route matched, or every attempt ended in an upstream error |
+| `503` | No backend is healthy with an available breaker |
+| `504` | All attempts timed out, or `total_timeout` expired before headers were sent |
+
+`499` appears in logs and metrics for client cancellation. All other status codes come from the upstream.
 
 ## Quick start: Docker demo
 
-Requires Docker with the Compose plugin. Run these commands from the repository root:
+Requires Docker with the Compose plugin:
 
 ```bash
 git clone https://github.com/aditya-rai-5/reverse_proxy.git
@@ -86,97 +195,54 @@ cd reverse_proxy
 docker compose up --build
 ```
 
-The stack starts the proxy, three mock backends, Prometheus, Grafana, and a traffic generator. It uses [demo/config.yaml](demo/config.yaml), mounted as the container's `/app/config.yaml`.
-
-Once the services start:
+The stack starts the proxy (using [demo/config.yaml](demo/config.yaml)), three mock backends, Prometheus, Grafana, and a traffic generator.
 
 ```bash
-curl -i http://localhost:8080/api/demo
-curl -i http://localhost:8080/limited/demo
-curl -i http://localhost:8080/breaker/demo
+curl -i http://localhost:8080/api/demo        # load balanced
+curl -i http://localhost:8080/limited/demo    # rate limited
+curl -i http://localhost:8080/breaker/demo    # circuit breaker trips
 curl -i http://127.0.0.1:9091/healthz
 curl http://127.0.0.1:9091/metrics
 ```
 
-- Proxy: [localhost:8080/api/demo](http://localhost:8080/api/demo).
-- Prometheus: [localhost:9090](http://localhost:9090).
-- Grafana: [localhost:3000](http://localhost:3000), using **admin / demo**. Open **Reverse Proxy → Reverse Proxy Demo**.
+- Prometheus: [localhost:9090](http://localhost:9090)
+- Grafana: [localhost:3000](http://localhost:3000), login **admin / demo**, dashboard **Reverse Proxy → Reverse Proxy Demo**
 
-The traffic generator continuously exercises `/api`, `/limited`, and `/breaker`. The `/limited` route deliberately produces rate-limit rejections. Backend3 returns `502` for normal requests while its `/health` endpoint stays healthy, so `/breaker` demonstrates circuit-breaker trips. During an open circuit, `/healthz` can report `503` even though backend3 is reachable.
+Backend3 deliberately returns `502` while its `/health` stays up, so `/breaker` keeps tripping its circuit; `/healthz` and `/readyz` may report `503` because of it.
 
-Stop the stack with `Ctrl+C`, then remove the containers and network:
-
-```bash
-docker compose down
-```
-
-Prometheus and Grafana data remain in named volumes. To also delete that demo data:
-
-```bash
-docker compose down -v
-```
-
-The bundled Grafana credentials are for the local demo only. Compose publishes ports `8080`, `9090`, and `3000` on all host interfaces by default; restrict exposure when running on a shared host. Management port `9091` is published only on host loopback. The container health check uses `/livez`, so an upstream failure does not restart a healthy proxy. The intentional `/breaker` failures can make `/readyz` return `503` while `/api` still works.
+Stop with `docker compose down`; add `-v` to also delete Prometheus and Grafana data. The Grafana credentials are demo-only, and ports `8080`, `9090`, and `3000` are published on all interfaces.
 
 ## Run locally
 
-Requires Git and **Go 1.27.1 or newer**, as declared in [go.mod](go.mod). The [Dockerfile](Dockerfile) currently builds with Go 1.27.2. Docker is optional for this workflow.
+Requires **Go 1.27.1 or newer** (see [go.mod](go.mod)).
 
-```bash
-git clone https://github.com/aditya-rai-5/reverse_proxy.git
-cd reverse_proxy
-go mod download
-```
-
-1. Start your upstream HTTP services. Each backend should serve the configured health-check path with a `2xx` response.
-2. Edit [config.yaml](config.yaml) to point to those services. The checked-in example references local ports `9000`–`9008`; `go run` does not start those backends.
-3. Run the proxy from the repository root:
+1. Start your upstream HTTP services. Each should answer the health-check path (default `/health`) with `2xx`.
+2. Point [config.yaml](config.yaml) at them. The checked-in example uses local ports `9000`–`9008`.
+3. Run the proxy:
 
    ```bash
    go run .
-   ```
-
-4. In another terminal, send a request and inspect backend status:
-
-   ```bash
    curl -i http://localhost:8080/api/users
    curl -i http://127.0.0.1:9091/healthz
    ```
 
-To build and run a binary instead:
-
-```bash
-go build .
-./reverse_proxy
-```
-
-The application always reads `config.yaml` from its **current working directory**. There is no command-line config-path flag. Restart the process after changing configuration. Press `Ctrl+C` to shut down.
+To build a binary: `go build . && ./reverse_proxy`.
 
 ## Configuration
 
-Select a file explicitly, or omit `--config` to use `config.yaml` in the current working directory:
-
 ```bash
-go run . --config ./demo/config.yaml --check-config
-go build -o reverse_proxy .
-./reverse_proxy --config ./config.yaml
-# After editing the selected file, reload the running binary:
-kill -HUP <proxy-pid>
+./reverse_proxy                           # uses ./config.yaml
+./reverse_proxy --config ./demo/config.yaml
+./reverse_proxy --config ./config.yaml --check-config   # validate and exit
+kill -HUP <proxy-pid>                     # reload after editing
 ```
 
-`--check-config` exits successfully only when configuration validation succeeds. It also reads and validates manual TLS certificate/key pairs. It starts no listeners, health probes, limiter workers, ACME requests, or backend requests. Relative file paths (including TLS files) remain relative to the process working directory.
+- `--check-config` validates the file, including TLS certificate/key pairs, without starting anything.
+- `SIGHUP` reloads routes, backends, limits, retry policies, trusted proxies, and health checks. Invalid files are rejected and the old configuration stays active. Changes to `port`, `server`, `management`, or `tls` require a restart. With `go run`, signal the binary's PID, not the parent.
+- Validation is strict: unknown fields, duplicate keys, and multiple YAML documents are rejected. Paths must start with `/` and contain no queries, percent escapes, dot segments, or repeated slashes. Route paths must be unique.
+- Backends must be HTTP(S) origin URLs (no credentials, path, query, or fragment) and unique within a route.
 
-The YAML schema rejects unknown fields at every level, duplicate mapping keys, and multiple documents. Anchors and merge keys are supported within schema fields; arbitrary top-level anchor containers such as `defaults:` are rejected. Listener ports must be 1–65535; omitted/zero TLS ports retain the documented defaults. Route, strip-prefix, and health-check paths must start with one slash and cannot contain queries, fragments, percent escapes, whitespace, controls, backslashes, repeated slashes, or dot segments. Route paths must be unique (overlapping prefixes remain valid).
-
-Backends must be absolute HTTP(S) origin URLs with valid hostnames or bracketed IPv6 addresses and valid optional ports. Credentials, base paths other than `/`, queries, and fragments are rejected because forwarding does not support them.
-
-Backend URLs must be unique within each route; use `weight` with weighted round-robin instead of repeating a URL. The same backend URL can be used in different routes.
-
-SIGHUP rereads the selected file and atomically replaces routes, backends, retry policies, limits, trusted proxies, and health-check settings. Requests already running finish with their previous configuration. Invalid files leave the active configuration intact and log an error. Changes to `port`, `server`, `management`, or any `tls` setting are rejected on reload and require a restart. Reload is signal-driven, not an automatic file watcher; use the binary's PID rather than the `go run` parent PID.
-
-Each successful reload starts fresh health, circuit-breaker, load-balancer, rate-limiter, and metrics state. Old health probes are canceled immediately; old limiter workers and idle connections are released after their in-flight requests finish. Management endpoint data switches together with the proxy configuration. Readiness waits for successful probes in the new generation.
-
-The following is a complete, smaller alternative to the checked-in configuration. Replace the backend URLs with your services:
+Example:
 
 ```yaml
 port: 8080
@@ -214,108 +280,65 @@ routes:
         weight: 1
 ```
 
-With this configuration, `/api/users` reaches an upstream as `/users`. An unrelated path has no matching route and returns `502`. Add a route with `path: /` if you want a catch-all.
+Here `/api/users` reaches an upstream as `/users`. Unmatched paths return `502`; add a `path: /` route for a catch-all.
 
 ### Routing and load balancing
 
-Give each route a unique absolute path. Routes are evaluated by longest matching path, independently of their order in YAML. `/api/` matches descendants but not the bare `/api`; Management paths are served only by the management listener; they are ordinary route paths on the application listener. Prefix stripping runs before regex rewriting. For example, this optional route field rewrites `/legacy/users` to `/v2/users`:
+Routes match by longest path prefix on a path boundary, regardless of YAML order. A route ending in `/` (such as `/api/`) matches descendants but not the bare path. Prefix stripping runs before regex rewriting:
 
 ```yaml
 rewrite:
   pattern: '^/legacy/(.*)$'
-  replacement: '/v2/$1'
+  replacement: '/v2/$1'   # /legacy/users -> /v2/users
 ```
 
-Choose a route's `algorithm`:
+| `algorithm` | Behavior |
+| --- | --- |
+| `round_robin` | Rotates across healthy backends. Default. |
+| `weighted_round_robin` | Smooth weighted rotation. Missing `weight` is `1`. Chosen automatically if `algorithm` is omitted and any weight exceeds `1`. |
+| `least_conn` | Fewest active requests. |
+| `ip_hash` | Hash of client IP over currently available backends; health changes can remap clients. |
+| `sticky` | Cookie-based affinity (`Path=/`, `HttpOnly`). `cookie_name` defaults to `SERVERID`; use a distinct name per route. |
 
-- `round_robin`: rotates across healthy backends; the default when no custom weights are supplied.
-- `weighted_round_robin`: distributes requests using smooth weighted round-robin. A backend's omitted or zero `weight` becomes `1`. If `algorithm` is omitted and any weight exceeds `1`, weighted round-robin is selected automatically.
-- `least_conn`: selects the healthy backend with the fewest active requests.
-- `ip_hash`: selects a backend using the client IP. It hashes over the currently available backend list, so health changes can remap clients.
-- `sticky`: keeps a client on a backend using a cookie. Set a distinct `cookie_name` for each sticky route; the default is `SERVERID`. Cookies use `Path=/` and `HttpOnly`, without explicit `Secure`, `SameSite`, or expiry attributes.
+### Defaults
 
-Sticky `cookie_name` values must be valid HTTP cookie names (ASCII token characters, without spaces, semicolons, or control characters); invalid names are rejected during configuration validation. An omitted or empty name uses `SERVERID`.
-
-Unhealthy backends and open circuits are skipped during selection.
-
-### Defaults and limits
-
-- `port` is required, including when TLS is configured. Without TLS, it is the HTTP listener port.
-- `server` applies to the application HTTP/HTTPS listener and the HTTP-to-HTTPS redirect/ACME listener. Omitted or zero fields default to `read_header_timeout: 5s`, `idle_timeout: 60s`, and `max_header_bytes: 1048576` (1 MiB). Negative values and malformed settings are rejected. The header timeout bounds reading request headers, including subsequent requests on a keep-alive connection; on HTTPS it also bounds the TLS handshake. The idle timeout bounds waiting for the next keep-alive request. Header size follows Go's `http.Server.MaxHeaderBytes` semantics, including the request line and some parser read-ahead. These settings do not impose request-body or response-write deadlines; route timeouts still apply. The separate management listener uses a `5s` header timeout, `10s` write timeout, and `30s` idle timeout. Listener policy changes require a restart; uploads and streams can opt into route `total_timeout` without changing these listener policies.
-- `management.address` defaults to `127.0.0.1:9091`; it must be a literal IP and a separate port. `management.allowed_cidrs` defaults to loopback ranges for loopback binds; non-loopback binds require an explicit allowlist.
-- `max_request_body_bytes` defaults to `10485760` (10 MiB) when omitted or zero. It limits retry buffering, **not upload size**: larger bodies stream to one backend without retries.
-- `health_check` defaults to `/health`, a `10s` interval, and a `5s` timeout. Probes use the backend's scheme and host plus this path, without route rewriting. Non-`2xx` responses and connection failures mark a backend unhealthy.
-- `timeout` is a per-attempt upstream timeout, such as `3s`. Omitted or zero adds no per-attempt deadline.
-- `total_timeout` is an optional whole-request budget, such as `10s`, starting when the proxy handler receives the request after header parsing. It includes retry-body buffering, uploads, all upstream attempts, and response delivery, including SSE. Omitted or zero disables it; negative or malformed values are rejected. The earlier of this deadline, the caller deadline, and each attempt timeout applies. Expiry stops retries and cancels upstream work without increasing backend failure counters. Before response headers are committed it returns `504`; after commitment it aborts the response without appending an error. Slow clients may not receive an error response. Route deadline changes apply on config reload.
-- `circuit_breaker` defaults to a failure threshold of `5` and a `10s` cooldown, even when the section is omitted. Successful health probes update backend health but do not clear circuit-breaker failures, close the circuit, or bypass cooldown. After cooldown, a healthy backend admits one application recovery request at a time in the half-open state. Other requests use another available backend or receive `503` if none is available. Upstream `5xx` responses count as breaker failures, including responses forwarded without retry (such as `500` and `503`). A successfully delivered response below `500` closes the circuit and clears its failures; an upstream failure reopens it and restarts cooldown. Cancellation releases the recovery slot without counting a failure. Late completions from an earlier circuit state cannot change the current state. Candidate scans, health reads, and metrics reads do not reserve recovery requests.
-- `rate_limit.requests_per_minute` enables per-IP limiting when positive. Omitted or zero disables that limiter. For an enabled limiter, omitted or zero `burst` defaults to `1`.
-
-A route may also define its own `rate_limit` section. Global and route limits both apply; a route limit does not replace the global limit. Management endpoints use their separate listener and IP allowlist instead of proxy request limiters.
+| Setting | Default | Notes |
+| --- | --- | --- |
+| `port` | required | HTTP port without TLS. |
+| `server.read_header_timeout` | `5s` | Also bounds the TLS handshake. |
+| `server.idle_timeout` | `60s` | Keep-alive idle time. |
+| `server.max_header_bytes` | `1048576` | 1 MiB. |
+| `management.address` | `127.0.0.1:9091` | Literal IP, separate port. |
+| `management.allowed_cidrs` | loopback | Required for non-loopback binds. |
+| `max_request_body_bytes` | `10485760` | Retry buffer limit, **not** upload limit. Larger bodies stream once without retries. |
+| `health_check` | `/health`, `10s`, `5s` | Path, interval, timeout. Probes hit the backend origin with no rewriting; non-`2xx` is unhealthy. |
+| route `timeout` | none | Per-attempt upstream timeout. |
+| route `total_timeout` | none | Whole-request budget: body buffering, all attempts, and response delivery (including SSE). |
+| route `circuit_breaker` | `5` failures, `10s` cooldown | Always active. |
+| `rate_limit.requests_per_minute` | disabled | Per client IP. `burst` defaults to `1`. A route `rate_limit` applies in addition to the global one. |
 
 ### Client IP and trusted proxies
 
-By default, rate limiting and IP hash balancing identify clients by the immediate
-connection peer (`RemoteAddr`). Client-supplied `X-Forwarded-For`, `X-Real-IP`, and
-`Forwarded` headers cannot override that identity.
-
-When running behind an ingress proxy you control, configure its actual source
-addresses as CIDRs at the top level:
+By default, clients are identified by the direct connection peer, and forwarding headers are ignored. Behind an ingress you control, list its source addresses:
 
 ```yaml
 trusted_proxies:
   - "10.20.0.5/32" # Replace with your ingress proxy's source address.
-  - "2001:db8:1::5/128" # Example IPv6 address; replace before use.
 ```
 
-An omitted or empty list trusts no proxies. Invalid CIDRs fail startup. Do not
-trust entire private networks or all addresses unless every sender in that range
-is a trusted proxy. The bundled configurations use `trusted_proxies: []`.
+Only trusted peers may supply `X-Forwarded-For`. The chain is walked right to left, and the first untrusted address is the client. `X-Real-IP` and `Forwarded` are never trusted. Keep the list narrow: trusting a whole subnet lets anyone in it spoof client IPs. Without trust, all clients behind an ingress share one rate-limit bucket.
 
-Only a trusted immediate peer may supply `X-Forwarded-For`. The proxy reads all
-header lines in order, walks the chain from right to left, skips trusted proxy
-addresses, and uses the first untrusted address. Your ingress must overwrite
-incoming forwarding headers or append the actual connecting client's address.
-For example, from a trusted peer, `1.2.3.4, 198.51.100.25` resolves to
-`198.51.100.25`; the leftmost value may have been supplied by the client.
-
-Missing, malformed, or entirely trusted chains fall back to the immediate peer.
-Header addresses must be IP literals without ports or IPv6 zones. IPv4-mapped
-IPv6 addresses are normalized to IPv4. `X-Real-IP` and `Forwarded` are never used
-for client identity. Deployments previously relying on those headers must configure
-their ingress to supply `X-Forwarded-For` instead. Without configured trust,
-clients behind an ingress share its rate-limit bucket and IP hash identity.
-
-The upstream receives one sanitized `X-Forwarded-For` address without a port,
-rather than the original chain. Incoming `X-Real-IP` and `Forwarded` are removed.
-If the peer address cannot be parsed, requests share an empty identity and no
-client-IP header is forwarded.
-
-`X-Forwarded-Proto` is always replaced with one value derived from the connection
-into this proxy: `https` for TLS, otherwise `http`. Supplied scheme values are
-ignored even when the peer is in `trusted_proxies`; that setting only grants trust
-for client-IP resolution. When an ingress terminates TLS and connects to this
-proxy over HTTP, the forwarded scheme is `http`.
-
-In both directions, every field named by any `Connection` header is removed
-before the standard hop-by-hop headers are removed. Request trailer maps and
-both directions' `Trailer` declarations are dropped; response trailers are never
-forwarded. Ordinary end-to-end headers and bodies continue to be forwarded.
+The upstream receives a single sanitized `X-Forwarded-For` address. `X-Forwarded-Proto` always reflects the connection into this proxy (`https` only when this proxy terminates TLS).
 
 ## Retry safety
 
-`retries` sets the number of **additional proxy-loop attempts** after the initial request:
+`retries` is the number of **additional attempts**, each on a different backend:
 
-- Omitted or `null`: defaults to `min(number of backends - 1, 2)`.
-- `retries: 0`: disables retries, including on routes with multiple backends.
-- A positive value: sets an explicit retry budget. Actual attempts also depend on eligible, available backends.
+- Omitted: `min(backends - 1, 2)`.
+- `0`: disabled.
+- `retry_methods` defaults to `[GET, HEAD, OPTIONS]`; `[]` disables retries.
 
-The proxy loop excludes backend URLs already attempted, so a single backend is not retried by that loop. Go's HTTP transport can also replay eligible requests internally on certain connection failures; the configured count is not an exact wire-attempt counter. Replayability is suppressed when route policy disallows retries.
-
-The effective budget, including zero, is reported by `/healthz`. Retries can follow upstream `502` or `504` responses, connection errors, or per-attempt timeouts. They are not triggered by every `5xx` response.
-
-`retry_methods` defaults to `[GET, HEAD, OPTIONS]`. A configured list replaces that default; `retry_methods: []` disables retries. Supported methods are `GET`, `HEAD`, `OPTIONS`, `POST`, `PATCH`, `PUT`, and `DELETE`.
-
-To opt a write method into retries, configure it explicitly:
+Write methods (`POST`, `PATCH`, `PUT`, `DELETE`) retry only when listed in `retry_methods` **and** the request carries exactly one non-empty `Idempotency-Key` header:
 
 ```yaml
 routes:
@@ -327,50 +350,36 @@ routes:
       - url: http://payments-2:9002
 ```
 
-`POST`, `PATCH`, `PUT`, and `DELETE` additionally require exactly one non-empty `Idempotency-Key` request header. The same key and buffered body are forwarded on each attempt. If `Connection` names `Idempotency-Key`, the key is removed during forwarding and write retries are disabled. A key alone does not enable retries, and oversized bodies still stream once.
+> [!WARNING]
+> Enable write retries only when **all backends share durable, atomic deduplication** of the key. The proxy forwards the key but does not deduplicate writes itself.
 
-Enable write retries only when **all backends share durable, atomic deduplication** for the key, bind it to the operation and payload, and retain the result long enough for retries. The proxy does not store keys or deduplicate writes.
-
-Client cancellation stops retries without increasing backend failure counters. Observations use `499` for cancellation and `504` for an expired client deadline; a disconnected client may not receive a response. Total request deadline expiry also records `504`. A route's per-attempt timeout can still count as an upstream failure while the client request remains active.
+Client cancellation stops retries and is not counted as a backend failure. The effective retry budget per route is shown in `/healthz`.
 
 ## HTTPS
 
-Add one of the following top-level `tls` sections to your configuration, keeping `port` and `routes`.
-
-### Certificate files
+Add a top-level `tls` section, using either certificate files:
 
 ```yaml
 tls:
   cert_file: /etc/reverse-proxy/tls/fullchain.pem
   key_file: /etc/reverse-proxy/tls/privkey.pem
-  https_port: 443
-  http_port: 80
+  https_port: 443 # default
+  http_port: 80   # default
 ```
 
-Both files must be readable by the proxy process. For local development, use unprivileged ports such as `8443` and `8080` if needed.
-
-### Automatic Let's Encrypt certificates
+or automatic Let's Encrypt certificates:
 
 ```yaml
 tls:
   auto_cert: true
-  domains:
-    - proxy.example.com
+  domains: [proxy.example.com]
   email: admin@example.com
   cache_dir: /var/lib/reverse-proxy/autocert
-  https_port: 443
-  http_port: 80
 ```
 
-Use exact hostnames without schemes, ports, or wildcards. DNS must point to the proxy, and public ports `80` and `443` must reach its HTTP and HTTPS listeners. Persist the certificate cache in a directory writable by the proxy. Enabling automatic certificates accepts the ACME provider's terms through `autocert`.
-
-Choose certificate files or `auto_cert`, not both. HTTPS defaults to port `443`, and HTTP defaults to port `80`. Ordinary HTTP requests redirect to HTTPS; automatic certificate mode also serves ACME HTTP-01 challenges. Without `tls`, the proxy serves plain HTTP on `port`.
-
-Keep private keys and certificate caches out of commits. The bundled Docker demo uses plain HTTP; a TLS deployment needs its own port mappings and certificate/cache mounts.
+The two modes are mutually exclusive. HTTP requests are redirected to HTTPS. For `auto_cert`, DNS must point at the proxy, public ports `80` and `443` must reach it, and `cache_dir` must be persistent and writable. Keep keys and certificate caches out of version control. The management listener stays plain HTTP.
 
 ## Health and monitoring
-
-**Upgrade:** move existing health checks and scrapers from the application port to management port `9091`. Use `/livez` for process/container health and `/readyz` for traffic admission. TLS on the application listener does not change the management listener, which stays HTTP.
 
 ```yaml
 management:
@@ -378,100 +387,78 @@ management:
   allowed_cidrs: ["127.0.0.0/8", "::1/128"]
 ```
 
-Every management request is checked against its direct TCP peer; `X-Forwarded-For` and other forwarded headers cannot grant access. Denied peers receive `403`. For remote monitoring, bind a private IP and explicitly allow only the monitoring/probe subnet. The demo allows private IPv4 Docker peers and loopback, and publishes the management port only on `127.0.0.1`. It is network access control, not bearer-token authentication; do not place an untrusted forwarding proxy inside an allowed subnet.
+Access is checked against the direct TCP peer only; disallowed peers get `403`. For remote monitoring, bind a private IP and allow only the monitoring subnet. These endpoints expose backend URLs.
 
-- `/livez` returns `200` while the process can respond, independently of upstream health. Restarting the proxy cannot repair a down backend.
-- `/readyz` returns `200` only after every configured route has at least one successfully probed, healthy backend whose breaker is not open. A failed replica does not make a route unready if another can serve it. Half-open breakers are eligible to receive recovery traffic. It returns `503` before probes succeed, while a route has no usable backend, and during shutdown while the listener remains open.
-- `/healthz` remains the detailed diagnostic below. Its stricter aggregate status is useful for investigation, not process restart decisions.
+| Endpoint | Use for | Returns `200` when |
+| --- | --- | --- |
+| `/livez` | Process/container liveness | The process can respond. |
+| `/readyz` | Load balancer admission | Every route has a probed, healthy backend with a non-open breaker. `503` during shutdown. |
+| `/healthz` | Diagnostics | All backends are healthy and no circuit is open; otherwise `503` with `"status": "degraded"`. JSON includes per-route algorithms, retries, limits, and backend state. |
+| `/metrics` | Prometheus scraping | Always. |
 
+### Metrics
 
-`GET /healthz` returns JSON with overall status, route algorithms, retry budgets, retry methods, rate limits, and backend details. Those details include health and circuit state, with weights, active connections, and failure counters where applicable.
+Labels use configured route and backend names, not request paths. Counters reset on restart and on reload.
 
-It returns `200` when all backends are probe-healthy and no circuit is open, or `503` with status `degraded` otherwise. A degraded result does not necessarily mean every route is unavailable. Backends start healthy before their first probe, and half-open circuits do not by themselves make the response degraded. The handlers do not restrict requests to GET.
-
-Both management endpoints expose configured backend URLs. Keep them behind appropriate network/access controls and avoid credentials in backend URLs.
-
-`GET /metrics` exposes Prometheus text metrics for requests, latency, backend health, rate-limit rejections, and circuit breakers. The demo includes [Prometheus configuration](prometheus/prometheus.yml) and a provisioned [Grafana dashboard](grafana/dashboards/reverse-proxy.json).
-
-Metrics use configured route/backend labels rather than individual request paths:
-
-- `http_requests_total{route,backend,status_code}` counts completed proxy-handler requests.
-- `http_request_duration_seconds` exposes a latency histogram in seconds with the same labels.
-- `rate_limit_rejections_total{route}` includes route rejections and `route="global"` for global rejections.
-- `backend_attempts_total{route,backend,status_code,outcome}` counts each explicit proxy attempt, including retries. A status of `0` means no upstream response headers arrived.
-- `backend_attempt_duration_seconds_sum` and `_count` record attempt duration, including response copying. Divide their rates for mean attempt duration. Outcomes are `success`, `upstream_error`, `transport_error`, `timeout`, `canceled`, and `response_error`. Internal transport replays are not separate attempts.
-- `backend_healthy_gauge{route,backend}` reports probe health as `0` or `1`.
-- `circuit_breaker_state{route,backend,state}` reports one active state per backend.
-- `circuit_breaker_trips_total{route,backend}` counts transitions into the open state.
-
-Global rate-limit rejections bypass the request counter/histogram; route rejections enter both request and rejection metrics. Retries produce one final request observation labeled with the last backend, plus separate attempt observations. Management requests are excluded. Counters reset on restart or successful configuration reload.
-
-For a Prometheus instance running directly on the same host:
+| Metric | Description |
+| --- | --- |
+| `http_requests_total{route,backend,status_code}` | Completed requests (global rate-limit rejections excluded). |
+| `http_request_duration_seconds` | Request latency histogram. |
+| `rate_limit_rejections_total{route}` | Rejections; `route="global"` for the global limiter. |
+| `backend_attempts_total{route,backend,status_code,outcome}` | Every attempt including retries. Outcomes: `success`, `upstream_error`, `transport_error`, `timeout`, `canceled`, `response_error`. |
+| `backend_attempt_duration_seconds_sum` / `_count` | Attempt duration. |
+| `backend_healthy_gauge{route,backend}` | Probe health, `0` or `1`. |
+| `circuit_breaker_state{route,backend,state}` | Current breaker state. |
+| `circuit_breaker_trips_total{route,backend}` | Transitions to open. |
 
 ```yaml
 scrape_configs:
   - job_name: reverse-proxy
     static_configs:
-      - targets: ["127.0.0.1:9091"]
+      - targets: ["127.0.0.1:9091"] # proxy:9091 inside Compose
 ```
 
-Inside a container, `localhost` refers to that container. The Compose setup uses `proxy:9091` over its private Docker network. Scrape the management HTTP listener even when application TLS is enabled.
+The demo ships a [Prometheus config](prometheus/prometheus.yml) and a [Grafana dashboard](grafana/dashboards/reverse-proxy.json).
 
 ### Completion logs
 
-Each completed application request writes one JSON record to stdout, outside global rate limiting, including rejected requests. Fields are `method`, configured `route`, last `backend`, response `status`, bytes written, `duration_ms`, `attempts`, and final attempt `outcome`. A request rejected before forwarding has `attempts: 0` and `outcome: "no_attempt"`; global rejections have route `unmatched` because routing has not run. Raw paths, query strings, headers, and bodies are omitted. Management requests do not produce application completion logs. Startup, probe, and shutdown diagnostics remain on stderr.
+Each application request writes one JSON line to stdout. Paths, queries, headers, and bodies are never logged. Diagnostics go to stderr.
 
 ```json
 {"level":"INFO","msg":"request_completed","method":"GET","route":"/api","backend":"http://backend2:9002","status":200,"bytes":21,"duration_ms":1.7,"attempts":2,"outcome":"success"}
 ```
 
-The final status describes headers sent to the client; `response_error` or `canceled` can accompany a `200` if the response failed after headers were committed. Completion logs are synchronous; a slow stdout consumer can reduce throughput.
+Requests rejected before forwarding log `attempts: 0` and `outcome: "no_attempt"`.
 
-### Performance and container checks
+## Troubleshooting
 
-See [PERFORMANCE.md](PERFORMANCE.md) for the repeatable local HTTP benchmark and its measured scope.
+- **Cannot read `config.yaml`:** pass `--config /path/to/config.yaml` or run from the directory containing it.
+- **Port already in use:** stop the conflicting process or change `port` (or the Compose port mapping).
+- **`502`:** the path matches no route, or the upstreams are failing. Check the proxy logs.
+- **`503`:** inspect `/healthz` for unhealthy backends or open circuits, and verify the health-check path.
+- **`429`:** check global and route rate limits.
+- **Empty Grafana dashboard:** check `docker compose ps` and `docker compose logs proxy prometheus`, then wait for scrapes.
+
+## Development
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for conventions and pull request guidance.
+
+```bash
+go build .
+go test ./...
+go test -race ./...
+go test -cover ./...
+go vet ./...
+```
+
+Container smoke test (also run in CI):
 
 ```bash
 docker build -t reverse-proxy-demo:local .
 sh scripts/container-smoke.sh reverse-proxy-demo:local
 ```
 
-The smoke test starts a temporary, portless Docker network with a backend and the production proxy image. It checks configuration, non-root execution, forwarding, management isolation, metrics, JSON logs, liveness during a backend outage, readiness recovery, and clean SIGTERM exit. It cleans up its own containers and network. CI runs the same script after building the image. It does not test public ACME issuance or the Grafana UI.
-
-## Troubleshooting
-
-- **Cannot read `config.yaml`:** pass `--config /path/to/config.yaml`, or place the configuration in the binary's working directory.
-- **Port already in use:** stop the conflicting process, change `port` locally, or change the published host port in Compose. Local and Docker workflows both use `8080` by default.
-- **`502` response:** check that the URL matches a route and that upstream URLs are reachable. Inspect proxy logs for forwarding errors.
-- **`503` response:** inspect `/healthz` for unhealthy backends or open circuits. Verify upstream `/health` responses and the configured probe path.
-- **`429` response:** check global and route rate limits; the demo's `/limited` route intentionally rejects excess traffic.
-- **Empty dashboard:** check `docker compose ps` and `docker compose logs proxy prometheus traffic-generator`, then allow time for scrapes and traffic to accumulate.
-- **Go build fails:** check `go version` against [go.mod](go.mod) and ensure dependencies can be downloaded. The Dockerfile pins its own compatible patch version.
-
-## Development and contributions
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, project structure, coding conventions, regression testing, and pull request guidance.
-
-Run the core checks from the repository root:
-
-```bash
-go build .
-go test -v ./...
-go test -race ./...
-go vet ./...
-```
-
-For coverage:
-
-```bash
-go test -cover ./...
-```
-
-## Dependency maintenance
-
-Repository configuration assigns Go modules and GitHub Actions to [Dependabot](.github/dependabot.yml), scheduled weekly on Monday at 09:00 Asia/Kolkata. [Renovate](.github/renovate.json) handles Dockerfile and Compose images, excludes the locally built demo image, enables a Dependency Dashboard, and requires dashboard approval for major image upgrades. Renovate automerge is disabled in its configuration.
-
-These files describe intended automation. The hosted Renovate app still requires repository access, and bot installation, repository security settings, and current remote CI results are not verified by a local checkout review. The [CI workflow](.github/workflows/ci.yml) verifies modules, builds, vets, runs race tests, validates Compose, and builds the image; it does not start the full demo stack.
+See [PERFORMANCE.md](PERFORMANCE.md) for the local benchmark. Dependencies are updated by [Dependabot](.github/dependabot.yml) (Go modules, Actions) and [Renovate](.github/renovate.json) (container images).
 
 ## License
 
